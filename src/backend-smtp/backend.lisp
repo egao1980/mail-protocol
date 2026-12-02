@@ -22,14 +22,16 @@ TLS is cl+ssl through cl-stack-ssl: implicit (TLS, port 465) or STARTTLS
 (port 587); AUTH PLAIN / LOGIN with USERNAME and PASSWORD."))
 
 (defun make-smtp-backend (&key (host "127.0.0.1") port (ehlo-host "localhost")
-                               username password starttls tls (tls-verify :required)
-                               (connect-timeout 30) (read-timeout 600))
+                            username password starttls tls (tls-verify :required)
+                            (connect-timeout 30) (read-timeout 600))
   "An SMTP backend. PORT defaults to 465 with :TLS (implicit TLS, Python
 SMTP_SSL), else 25. :STARTTLS T upgrades after EHLO and refuses to go on
 in the clear when the server does not offer it. :USERNAME / :PASSWORD
 authenticate (AUTH PLAIN, else LOGIN). TLS-VERIFY is cl+ssl's :VERIFY.
-CONNECT-TIMEOUT bounds the connect, READ-TIMEOUT (seconds, NIL for none)
-the wait for each reply: a server that stops answering is MAIL-SEND-ERROR."
+CONNECT-TIMEOUT bounds the connect and the TLS handshake, READ-TIMEOUT
+(seconds, NIL for none) the wait for each reply and each write (a command,
+64 KiB of DATA): a server that stops answering or stops reading is
+MAIL-SEND-ERROR, on every OS."
   (when (and tls starttls)
     (error 'mail-send-error :message ":tls and :starttls are exclusive"))
   (make-instance 'smtp-backend :host host :port (or port (if tls 465 25))
@@ -49,8 +51,16 @@ the wait for each reply: a server that stops answering is MAIL-SEND-ERROR."
   "Run BODY; a socket, stream or TLS failure becomes MAIL-SEND-ERROR with
 the original condition as its CAUSE (the report prints it)."
   `(handler-case (progn ,@body)
-     ;; cl+ssl exports no base condition; CL+SSL-ERROR is its root.
-     ((or usocket:socket-error usocket:ns-error stream-error cl+ssl::cl+ssl-error) (e)
+     ;; io-socket: IO-TIMEOUT (connect timeout, an idle window or the
+     ;; deadline passed) and IO-SOCKET-ERROR (refused connect, reset). cl+ssl
+     ;; exports no base condition; CL+SSL-ERROR is its root. io-socket's SBCL
+     ;; connect makes its sockets with sb-bsd-sockets, whose own errors can
+     ;; escape it (no address family, no descriptors).
+     ((or io-socket:io-timeout io-socket:io-socket-error
+          usocket:socket-error usocket:ns-error stream-error cl+ssl::cl+ssl-error
+          #+sbcl sb-bsd-sockets:socket-error
+          #+sbcl sb-bsd-sockets:name-service-error)
+         (e)
        (error 'mail-send-error :message (%endpoint ,backend) :cause e))))
 
 (defun %text-stream (binary)
@@ -61,45 +71,47 @@ writes CR LF itself)."
   (flexi-streams:make-flexi-stream
    binary :external-format (flexi-streams:make-external-format :latin-1 :eol-style :lf)))
 
-(defun %tls-stream (backend binary)
-  "A TLS client stream over BINARY, with SNI and hostname verification."
-  (cl+ssl:make-ssl-client-stream binary :hostname (smtp-host backend)
-                                        :verify (smtp-tls-verify backend)))
+(defun %tls-stream (backend socket)
+  "A TLS client stream with SNI and hostname verification over SOCKET, an
+IO-SOCKET:DEADLINE-STREAM: cl+ssl runs over its raw descriptor (the
+socket's own usocket stream on a Lisp where io-socket has none). The
+handshake runs under WITH-IO-DEADLINE of CONNECT-TIMEOUT seconds."
+  (flet ((handshake ()
+           (cl+ssl:make-ssl-client-stream
+            (or (io-socket:deadline-stream-fd socket)
+                (usocket:socket-stream (io-socket:deadline-stream-socket socket)))
+            :hostname (smtp-host backend)
+            :verify (smtp-tls-verify backend))))
+    (let ((seconds (smtp-connect-timeout backend)))
+      (if seconds
+          (io-socket:with-io-deadline (seconds) (handshake))
+          (handshake)))))
 
-(defun %close-quietly (streams socket)
-  "Teardown after a send that may have failed half way: the connection is
-being dropped, so its own transport errors are of no further use."
-  (handler-case
-      (progn
-        (dolist (s streams) (close s :abort t))
-        (usocket:socket-close socket))
-    ((or stream-error usocket:socket-error cl+ssl::cl+ssl-error) () nil)))
-
-(defun %reply-waiter (socket seconds)
-  "A SMTP-DIALOGUE :AWAIT-REPLY function: true as soon as the input stream
-has data or SOCKET is readable (end of file included, which the read then
-reports), NIL when SECONDS pass first. usocket:wait-for-input can return
-early with nothing ready (SBCL on Windows), so an early return before the
-deadline looks again rather than giving up."
-  (lambda (in)
-    (let ((deadline (+ (get-internal-real-time)
-                       (round (* seconds internal-time-units-per-second)))))
-      (loop
-        (when (listen in)
-          (return t))
-        (let ((left (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)))
-          (unless (plusp left)
-            (return nil))
-          (if (usocket:wait-for-input socket :timeout (min left 1) :ready-only t)
-              (return t)
-              (sleep (min 1/20 left))))))))
+(defun %close-quietly (streams socket abort)
+  "Teardown: STREAMS (the text and TLS streams, newest first), then SOCKET,
+the IO-SOCKET:DEADLINE-STREAM under them. ABORT (a send that failed half
+way, a timeout included) resets the connection, so the close never waits
+for a server that stopped reading; the connection is being dropped, so its
+own transport errors are of no further use."
+  (unwind-protect
+       (dolist (s streams)
+         (handler-case (close s :abort abort)
+           ((or stream-error usocket:socket-error cl+ssl::cl+ssl-error) () nil)))
+    (handler-case (close socket :abort abort)
+      ((or stream-error usocket:socket-error) ()
+        (close socket :abort t)))))
 
 (defmethod backend-send ((backend smtp-backend) message &key)
   "Send MESSAGE over one SMTP connection. The envelope is the addr-specs of
 ENVELOPE-SENDER and ENVELOPE-RECIPIENTS (smtplib's send_message), worked
 out before connecting: an address that does not parse signals
-MAIL-ADDRESS-ERROR and nothing is sent. Each reply is waited for at most
-READ-TIMEOUT seconds."
+MAIL-ADDRESS-ERROR and nothing is sent. The connection is an
+IO-SOCKET:DEADLINE-STREAM on every OS: CONNECT-TIMEOUT bounds the connect
+and the TLS handshake; READ-TIMEOUT is its idle read and write window and
+bounds each command, each reply and each 64 KiB of DATA with
+WITH-IO-DEADLINE (*STEP-TIMEOUT*), over TLS too. A timeout is
+MAIL-SEND-ERROR with the IO-TIMEOUT as its CAUSE, and the connection is
+dropped."
   (unless (message-p message)
     (error 'mail-send-error :message "send expects a message"))
   (let ((from (envelope-sender message))
@@ -109,39 +121,37 @@ READ-TIMEOUT seconds."
       (error 'mail-send-error :message "message has no From"))
     (unless rcpts
       (error 'mail-send-error :message "no recipients"))
-    (let ((socket (%with-transport-errors (backend)
-                    (usocket:socket-connect (smtp-host backend) (smtp-port backend)
-                                            :element-type '(unsigned-byte 8)
-                                            :timeout (smtp-connect-timeout backend))))
-          (read-timeout (smtp-read-timeout backend))
-          (streams '()))
+    (let* ((read-timeout (smtp-read-timeout backend))
+           (socket (%with-transport-errors (backend)
+                     (io-socket:socket-connect (smtp-host backend) (smtp-port backend)
+                                               :connect-timeout (smtp-connect-timeout backend)
+                                               :read-timeout read-timeout
+                                               :write-timeout read-timeout)))
+           (streams '())
+           (done nil))
       (flet ((text (binary)
                (let ((s (%text-stream binary)))
                  (push s streams)
+                 s))
+             (tls ()
+               (let ((s (%tls-stream backend socket)))
+                 (push s streams)
                  s)))
         (unwind-protect
-            (%with-transport-errors (backend)
-              (when read-timeout
-                ;; Where usocket can (SBCL: the stream's own timeout, which
-                ;; :TIMEOUT above set to the connect timeout), reads mid-reply
-                ;; get the same limit.
-                (setf (usocket:socket-option socket :receive-timeout) read-timeout))
-              (let* ((raw (usocket:socket-stream socket))
-                     (stream (text (if (smtp-tls backend)
-                                       (%tls-stream backend raw)
-                                       raw))))
-                (smtp-dialogue stream stream
-                               :from from
-                               :recipients rcpts
-                               :data data
-                               :ehlo-host (smtp-ehlo-host backend)
-                               :username (smtp-username backend)
-                               :password (slot-value backend 'password)
-                               :await-reply (and read-timeout
-                                                 (%reply-waiter socket read-timeout))
-                               :starttls (and (smtp-starttls backend)
-                                              (lambda ()
-                                                (let ((tls (text (%tls-stream backend raw))))
-                                                  (values tls tls)))))))
-          (%close-quietly streams socket)))))
+             (%with-transport-errors (backend)
+               (let ((stream (text (if (smtp-tls backend) (tls) socket)))
+                     (*step-timeout* read-timeout))
+                 (smtp-dialogue stream stream
+                                :from from
+                                :recipients rcpts
+                                :data data
+                                :ehlo-host (smtp-ehlo-host backend)
+                                :username (smtp-username backend)
+                                :password (slot-value backend 'password)
+                                :starttls (and (smtp-starttls backend)
+                                               (lambda ()
+                                                 (let ((s (text (tls))))
+                                                   (values s s)))))
+                 (setf done t)))
+          (%close-quietly streams socket (not done))))))
   message)

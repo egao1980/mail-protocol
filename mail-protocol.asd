@@ -1,5 +1,5 @@
 (defsystem "mail-protocol"
-  :version "0.3.7"
+  :version "0.4.0"
   :description "Email message + send GFs + IMAP (stack-mail); MIME via mime-protocol"
   :author "egao1980"
   :license "MIT"
@@ -18,7 +18,7 @@
 
 (defsystem "mail-protocol/tests"
   :depends-on ("mail-protocol" "mail-backend-memory" "mail-backend-smtp" "rove"
-               "usocket" "cl-stack-ssl" "datetime-protocol" "flexi-streams")
+               "usocket" "io-socket" "cl-stack-ssl" "datetime-protocol" "flexi-streams")
   :pathname "tests"
   :serial t
   :components ((:file "package")
@@ -42,7 +42,8 @@
                (:file "imap-live-test")
                (:file "imap-leftovers-test")
                (:file "address-leftovers-test")
-               (:file "charset-test"))
+               (:file "charset-test")
+               (:file "io-timeout-test"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "tests failed for ~A" (component-name c)))))

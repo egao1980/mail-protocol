@@ -182,11 +182,14 @@
   (let ((e (handler-case
                (progn (backend-send (mail-backend-smtp:make-smtp-backend :port 1)
                                     (make-message :from "a@ex.com" :to "b@ex.com"))
-                      nil)
+                 nil)
              (mail-send-error (e) e))))
     (ok (typep e 'mail-send-error) "a refused connection is a mail-send-error")
-    (ok (and e (typep (mail-send-error-cause e) 'usocket:socket-error))
-        "with the usocket condition as cause")))
+    (ok (and e (typep (mail-send-error-cause e)
+                      '(or io-socket:io-socket-error io-socket:io-connect-timeout
+                        usocket:socket-error)))
+        (format nil "with the socket condition as cause (~S)"
+                (and e (type-of (mail-send-error-cause e)))))))
 
 (deftest smtp-backend-defaults
   (ok (= 465 (mail-backend-smtp::smtp-port (mail-backend-smtp:make-smtp-backend :tls t))))
