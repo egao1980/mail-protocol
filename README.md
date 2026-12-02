@@ -4,9 +4,9 @@ Email **compose / parse / send / IMAP** for [cl-stack](https://github.com/egao19
 
 | System | Role | OCI |
 |--------|------|-----|
-| `mail-protocol` (`stack-mail`) | `make-message` / `add-alternative` / `add-attachment` / `parse-message` / `send` / IMAP | **0.3.6** |
-| `mail-backend-memory` | Default in tests — records sent messages | **0.3.6** |
-| `mail-backend-smtp` | SMTP: AUTH PLAIN / LOGIN, STARTTLS, implicit TLS (cl-stack-ssl) | **0.3.6** |
+| `mail-protocol` (`stack-mail`) | `make-message` / `add-alternative` / `add-attachment` / `parse-message` / `send` / IMAP | **0.4.0** |
+| `mail-backend-memory` | Default in tests — records sent messages | **0.4.0** |
+| `mail-backend-smtp` | SMTP over [io-socket](https://github.com/egao1980/io-protocol#io-socket-deadline-bounded-socket-streams): AUTH PLAIN / LOGIN, STARTTLS, implicit TLS (cl-stack-ssl) | **0.4.0** |
 
 Bcc is envelope-only (stripped from `print-message`).
 
@@ -56,14 +56,15 @@ Bcc is envelope-only (stripped from `print-message`).
 | `:starttls` | `nil` | upgrade after EHLO; a server that does not offer STARTTLS is an error, never a plain send |
 | `:username` `:password` | `nil` | AUTH PLAIN, else LOGIN, whichever the server offers first |
 | `:tls-verify` | `:required` | cl+ssl's `:verify`; SNI + hostname check, OS trust store from cl-stack-ssl |
-| `:ehlo-host` `:connect-timeout` | `"localhost"` `30` | |
-| `:read-timeout` | `600` | seconds to wait for each reply (`nil`: no wait); a server that stops answering is `mail-send-error` naming the reply. 600 is RFC 5321 §4.5.3.2's longest client timeout (the reply to the end of DATA), so a slow server that has taken the message is not given up on |
+| `:ehlo-host` | `"localhost"` | |
+| `:connect-timeout` | `30` | seconds for the TCP connect and the TLS handshake (implicit or STARTTLS) |
+| `:read-timeout` | `600` | seconds to wait for each reply, and for each write (a command, 64 KiB of DATA) to finish (`nil`: no limit); a server that stops answering, or stops reading a large message, is `mail-send-error` naming the reply or the message, the io-socket `io-timeout` as its `cause`, on every OS (Windows included), and the connection is closed. The connection is an io-socket `deadline-stream` with this as its idle read/write window, and each step runs under `io-socket:with-io-deadline` of the same length, which also bounds cl+ssl's waits over TLS (SBCL; on other Lisps TLS waits are not bounded). 600 is RFC 5321 §4.5.3.2's longest client timeout (the reply to the end of DATA), so a slow server that has taken the message is not given up on |
 
 The envelope is what smtplib's `send_message` uses: `envelope-sender` is the addr-spec of `Sender`, else of the first `From` mailbox (`""`, the null reverse-path `MAIL FROM:<>` for bounces, when that field is empty or its mailbox is `<>`, as in `Mailer Daemon <>` or `<> (bounce)`), and `envelope-recipients` the addr-specs of every `To`, `Cc` and `Bcc` mailbox, group members included, each once, `<>` refused (the local part is case-sensitive, the domain is not, RFC 5321 §2.4). `From: Ann <ann@ex.com>` goes out as `MAIL FROM:<ann@ex.com>` (#4). Both are worked out before connecting, so a bad address sends nothing.
 
 No SMTP command carries CR or LF: an address that holds one is refused when the message is made, `smtp-dialogue` reduces every path argument to its addr-spec, and any command line with CR or LF is refused with `mail-send-error` before it is written, as smtplib's `putcmd` does (#8). AUTH PLAIN refuses a NUL in the credentials. Once the server has taken the message (250 after DATA), the send has succeeded: a missing or odd reply to QUIT, or a dropped connection, is not an error, so a retry never delivers twice. `MAIL FROM` gets `BODY=8BITMIME` when the data has 8-bit octets and the server offers it, and `SMTPUTF8` for a non-ASCII envelope address (a server without SMTPUTF8 is an error).
 
-Conditions: `mail-send-error` (`code` = SMTP reply code, `cause` = usocket / stream / cl+ssl condition, e.g. a refused connection) and its subclass `mail-auth-error` (535, or no common AUTH mechanism). `smtp-dialogue` drives the protocol on any pair of character streams, one character per octet (tests script it), its `:await-reply` function called before each reply (the backend's waits on the socket for `:read-timeout`); the backend's streams are ISO-8859-1, so `print-message`'s octets reach the wire as they are (#5). The DATA payload is sent as smtplib sends it: every line end (CRLF, a bare LF or a bare CR) becomes CRLF before dot-stuffing, so a bare CR never reaches the wire and a body holding `<CR>.<CR>` cannot end the message early (SMTP smuggling, #7).
+Conditions: `mail-send-error` (`code` = SMTP reply code, `cause` = the io-socket condition (an `io-timeout` subclass, or `io-socket-error` for a refused or reset connection), else the usocket / stream / cl+ssl condition) and its subclass `mail-auth-error` (535, or no common AUTH mechanism). `smtp-dialogue` drives the protocol on any pair of character streams, one character per octet (tests script it), an optional `:await-reply` function called before each reply (the backend passes none: io-socket bounds its waits); the backend's streams are ISO-8859-1, so `print-message`'s octets reach the wire as they are (#5). The DATA payload is sent as smtplib sends it: every line end (CRLF, a bare LF or a bare CR) becomes CRLF before dot-stuffing, so a bare CR never reaches the wire and a body holding `<CR>.<CR>` cannot end the message early (SMTP smuggling, #7).
 
 ## IMAP
 

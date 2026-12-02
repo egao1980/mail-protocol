@@ -11,19 +11,45 @@ to its ISO-8859-1 stream. ASCII comes back as it is."
       string
       (map 'string #'code-char (encoding-protocol:encode string :encoding :utf-8))))
 
+(defvar *step-timeout* nil
+  "NIL, or seconds: each command written, each reply read and each 64 KiB of
+DATA runs under IO-SOCKET:WITH-IO-DEADLINE of this many seconds. The SMTP
+backend binds it to its :READ-TIMEOUT. Over plain TCP its deadline-stream's
+idle windows bound the same steps; over TLS the deadline is what bounds
+cl+ssl's waits on the raw descriptor (SBCL).")
+
+(defun %call-bounded (direction what thunk)
+  "Call THUNK, under WITH-IO-DEADLINE of *STEP-TIMEOUT* seconds when that is
+set. An IO-SOCKET:IO-TIMEOUT (an idle window or the deadline passed) is
+MAIL-SEND-ERROR naming WHAT, the timeout as its CAUSE. DIRECTION is :READ
+(waiting for a reply) or :WRITE. After it the connection is out of step:
+the backend drops it."
+  (handler-case (if *step-timeout*
+                    (io-socket:with-io-deadline (*step-timeout*) (funcall thunk))
+                    (funcall thunk))
+    (io-socket:io-timeout (e)
+      (error 'mail-send-error
+             :message (if (eq direction :read)
+                          (format nil "no ~@[~A ~]reply within the read timeout" what)
+                          (format nil "~@[~A ~]not sent within the write timeout" what))
+             :cause e))))
+
 (defun %write-line (out line)
   "Write the SMTP command LINE and CRLF. A command holding CR or LF is
 refused with MAIL-SEND-ERROR before anything is written: the server would
 take the rest as another command (SMTP command injection, as smtplib's
-putcmd refuses it). Non-ASCII goes out as UTF-8 (SMTPUTF8)."
+putcmd refuses it). Non-ASCII goes out as UTF-8 (SMTPUTF8). The write is
+one %CALL-BOUNDED step."
   (let ((bad (position-if (lambda (c) (member c '(#\Return #\Newline))) line)))
     (when bad
       (error 'mail-send-error
              :message (format nil "the SMTP command ~S holds ~:[LF~;CR~] at ~D; the rest would be sent as another command"
                               line (char= #\Return (char line bad)) bad))))
-  (write-string (%octet-string line) out)
-  (%crlf out)
-  (finish-output out))
+  (%call-bounded :write "SMTP command"
+                 (lambda ()
+                   (write-string (%octet-string line) out)
+                   (%crlf out)
+                   (finish-output out))))
 
 (defvar *await-reply* nil
   "NIL, or a function of the input stream, called before each SMTP reply is
@@ -31,30 +57,34 @@ read: true when the reply can be read, NIL when none came within the read
 timeout. SMTP-DIALOGUE binds it from its :AWAIT-REPLY.")
 
 (defun %read-reply (in &optional what)
-  "Read one SMTP reply, continuation lines included. When *AWAIT-REPLY* is
-a function, it is called with IN first; NIL from it (no reply within the
-read timeout) is MAIL-SEND-ERROR naming WHAT.
+  "Read one SMTP reply, continuation lines included, as one %CALL-BOUNDED
+step: a reply that does not come in time is MAIL-SEND-ERROR naming WHAT.
+When *AWAIT-REPLY* is a function, it is called with IN first; NIL from it
+(no reply within the read timeout) is that MAIL-SEND-ERROR too.
 → (values code text lines): TEXT is the last line's text, LINES every line's."
   (when (and *await-reply* (not (funcall *await-reply* in)))
     (error 'mail-send-error
            :message (format nil "no ~@[~A ~]reply within the read timeout" what)))
-  (let ((lines '())
-        (code nil))
-    (loop
-      (let ((line (read-line in nil nil)))
-        (unless line
-          (error 'mail-send-error :message "SMTP connection closed"))
-        (setf line (string-right-trim '(#\Return) line))
-        (let ((n (and (>= (length line) 3)
-                      (every #'digit-char-p (subseq line 0 3))
-                      (parse-integer line :end 3))))
-          (unless n
-            (error 'mail-send-error :message (format nil "bad SMTP reply: ~S" line)))
-          (setf code n)
-          (push (if (> (length line) 4) (subseq line 4) "") lines)
-          (unless (and (> (length line) 3) (char= (char line 3) #\-))
-            (let ((all (reverse lines)))
-              (return (values code (first lines) all)))))))))
+  (%call-bounded
+   :read what
+   (lambda ()
+     (let ((lines '())
+           (code nil))
+       (loop
+         (let ((line (read-line in nil nil)))
+           (unless line
+             (error 'mail-send-error :message "SMTP connection closed"))
+           (setf line (string-right-trim '(#\Return) line))
+           (let ((n (and (>= (length line) 3)
+                         (every #'digit-char-p (subseq line 0 3))
+                         (parse-integer line :end 3))))
+             (unless n
+               (error 'mail-send-error :message (format nil "bad SMTP reply: ~S" line)))
+             (setf code n)
+             (push (if (> (length line) 4) (subseq line 4) "") lines)
+             (unless (and (> (length line) 3) (char= (char line 3) #\-))
+               (let ((all (reverse lines)))
+                 (return (values code (first lines) all)))))))))))
 
 (defun %expect (in expected &key (condition 'mail-send-error) what)
   "Read a reply; its code must be EXPECTED (an integer or a list of them),
@@ -166,6 +196,20 @@ mangled."
                                  (char-code (char data wide)) wide))))
      data)))
 
+(defun %write-data (out payload)
+  "Write the dot-stuffed DATA PAYLOAD and flush it, each 64 KiB one
+%CALL-BOUNDED step, so a server that stops reading a large message is a
+timeout while one that keeps reading slowly is not."
+  (let ((chunk 65536)
+        (len (length payload)))
+    (loop for start from 0 below len by chunk
+          do (let ((start start))
+               (%call-bounded :write "message"
+                              (lambda ()
+                                (write-string payload out
+                                              :start start :end (min len (+ start chunk)))))))
+    (%call-bounded :write "message" (lambda () (finish-output out)))))
+
 (defun smtp-dialogue (in out &key from recipients data (ehlo-host "localhost")
                          username password starttls
                          (auth-mechanisms '("PLAIN" "LOGIN"))
@@ -178,11 +222,13 @@ first of AUTH-MECHANISMS the server offers: PLAIN, LOGIN), then MAIL / RCPT
 / DATA / QUIT. A server that does not offer a requested STARTTLS or AUTH
 signals MAIL-SEND-ERROR / MAIL-AUTH-ERROR rather than sending in the clear.
 
-AWAIT-REPLY, when given, is called with the input stream before each reply
-is read: true when the reply can be read, NIL when none came in time, which
-is MAIL-SEND-ERROR naming the reply (no EHLO reply within the read timeout).
-The SMTP backend passes one that waits on its socket for :READ-TIMEOUT
-seconds.
+An IO-SOCKET:IO-TIMEOUT while a command is written or a reply read is
+MAIL-SEND-ERROR naming the reply (no EHLO reply within the read timeout),
+the timeout as its CAUSE; *STEP-TIMEOUT* (the backend's :READ-TIMEOUT)
+bounds each step with IO-SOCKET:WITH-IO-DEADLINE. AWAIT-REPLY, when given,
+is called with the input stream before each reply is read: true when the
+reply can be read, NIL when none came in time, which is the same
+MAIL-SEND-ERROR.
 
 FROM and each of RECIPIENTS go into MAIL FROM / RCPT TO as their addr-spec
 (PARSE-ADDRESS: \"Ann <ann@ex.com>\" → <ann@ex.com>); one that does not
@@ -238,8 +284,7 @@ never retries a delivered message. → T."
       (%expect in '(250 251) :what "RCPT TO"))
     (%write-line out "DATA")
     (%expect in 354 :what "DATA")
-    (write-string (dot-stuff data) out)
-    (finish-output out)
+    (%write-data out (dot-stuff data))
     (%expect in 250 :what "message")
     ;; The message is delivered; the end of the session cannot undo that.
     (handler-case (progn (%write-line out "QUIT")
