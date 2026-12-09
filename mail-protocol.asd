@@ -1,7 +1,7 @@
 (defsystem "mail-protocol"
   :version "0.4.0"
   :description "Email message + send GFs + IMAP (stack-mail); MIME via mime-protocol"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "mime-protocol" "0.3.5") (:version "encoding-protocol" "0.6.0")
                "datetime-protocol" "bordeaux-threads")
