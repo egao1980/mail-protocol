@@ -9,7 +9,11 @@
 
 (define-condition mail-address-error (mail-parse-error)
   ((address :initarg :address :reader mail-address-error-address :initform nil
-            :documentation "The address text at fault."))
+            :documentation "The address text at fault.")
+   (cause :initarg :cause :reader mail-address-error-cause :initform nil
+          :documentation "The condition under this one, if any: a
+CL-STACK-IDNA:IDNA-ERROR for a domain, an IP-PROTOCOL:IP-PARSE-ERROR for an
+address literal."))
   (:report (lambda (c s)
              (format s "Mail address error~@[ in ~S~]~@[: ~A~]"
                      (mail-address-error-address c)
@@ -17,7 +21,9 @@
   (:documentation
    "An address that is not RFC 5322 syntax where the addr-spec is needed (the
 SMTP envelope), or that holds CR, LF or NUL: a line break would end the
-header field or the SMTP command and let the rest pose as another one."))
+header field or the SMTP command and let the rest pose as another one.
+PARSE-ADDR-SPEC signals it for anything that is not a strict RFC 5321
+Mailbox."))
 (define-condition mail-send-error (mail-error)
   ((code :initarg :code :reader mail-send-error-code :initform nil
          :documentation "The SMTP reply code, when a server refused.")

@@ -1,5 +1,5 @@
 (defsystem "mail-backend-memory"
-  :version "0.4.0"
+  :version "0.5.0"
   :description "mail-protocol backend — record sends in memory"
   :author "Nikolai Matiushev"
   :license "MIT"

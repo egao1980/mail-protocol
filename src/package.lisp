@@ -79,6 +79,9 @@
            #:imap-utf7-decode
            #:imap-append
            #:imap-store
-           #:imap-literal))
+           #:imap-literal
+           #:parse-addr-spec
+           #:valid-addr-spec-p
+           #:mail-address-error-cause))
 
 (in-package #:mail-protocol)
