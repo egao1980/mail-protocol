@@ -1,5 +1,5 @@
 (defsystem "mail-backend-smtp"
-  :version "0.4.0"
+  :version "0.5.0"
   :description "mail-protocol backend — SMTP over io-socket (deadline-bounded sockets), AUTH PLAIN/LOGIN, STARTTLS and implicit TLS through cl-stack-ssl (smtplib-shaped)"
   :author "Nikolai Matiushev"
   :license "MIT"
