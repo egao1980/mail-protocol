@@ -12,6 +12,9 @@
                          :initform nil
                          :documentation "True: AUTH may go over a connection without TLS.")
    (tls-verify :initarg :tls-verify :accessor smtp-tls-verify :initform :required)
+   (tls-ca-file :initarg :tls-ca-file :accessor smtp-tls-ca-file :initform nil
+                :documentation "NIL (the OS trust store), or a PEM file whose
+certificates are the only ones trusted.")
    (connect-timeout :initarg :connect-timeout :accessor smtp-connect-timeout
                     :initform 30)
    (read-timeout :initarg :read-timeout :accessor smtp-read-timeout :initform 600
@@ -21,19 +24,24 @@ the end of DATA), so a slow server that has taken the message is not given
 up on and sent the message again."))
   (:documentation
    "SMTP submission (smtplib-shaped). One connection per BACKEND-SEND.
-TLS is cl+ssl through cl-stack-ssl: implicit (TLS, port 465) or STARTTLS
-(port 587); AUTH PLAIN / LOGIN with USERNAME and PASSWORD."))
+TLS through CL-STACK-SSL:MAKE-TLS-CLIENT-STREAM: implicit (TLS, port 465)
+or STARTTLS (port 587); AUTH PLAIN / LOGIN with USERNAME and PASSWORD."))
 
 (defun make-smtp-backend (&key (host "127.0.0.1") port (ehlo-host "localhost")
                             username password starttls tls allow-plaintext-auth
                             (tls-verify :required)
+                            tls-ca-file
                             (connect-timeout 30) (read-timeout 600))
   "An SMTP backend. PORT defaults to 465 with :TLS (implicit TLS, Python
 SMTP_SSL), else 25. :STARTTLS T upgrades after EHLO and refuses to go on
 in the clear when the server does not offer it. :USERNAME / :PASSWORD
 authenticate (AUTH PLAIN, else LOGIN), only over :TLS or :STARTTLS unless
 :ALLOW-PLAINTEXT-AUTH is true (0.6.0): else a send signals MAIL-AUTH-ERROR
-before anything is written. TLS-VERIFY is cl+ssl's :VERIFY.
+before anything is written. TLS-VERIFY :REQUIRED (default) checks the
+server's chain and host name (an IP address: the certificate's IP
+entries); :OPTIONAL, or NIL for no check. TLS-CA-FILE (PEM, 0.7.0) trusts
+only its certificates, with the stack's TLS defaults. A failed handshake is
+MAIL-SEND-ERROR whose CAUSE is a CL-STACK-SSL:TLS-ERROR.
 CONNECT-TIMEOUT bounds the connect and the TLS handshake, READ-TIMEOUT
 (seconds, NIL for none) the wait for each reply and each write (a command,
 64 KiB of DATA): a server that stops answering or stops reading is
@@ -44,6 +52,7 @@ MAIL-SEND-ERROR, on every OS."
                                :ehlo-host ehlo-host
                                :username username :password password
                                :starttls starttls :tls tls :tls-verify tls-verify
+                               :tls-ca-file tls-ca-file
                                :allow-plaintext-auth allow-plaintext-auth
                                :connect-timeout connect-timeout
                                :read-timeout read-timeout))
@@ -59,12 +68,14 @@ MAIL-SEND-ERROR, on every OS."
 the original condition as its CAUSE (the report prints it)."
   `(handler-case (progn ,@body)
      ;; io-socket: IO-TIMEOUT (connect timeout, an idle window or the
-     ;; deadline passed) and IO-SOCKET-ERROR (refused connect, reset). cl+ssl
-     ;; exports no base condition; CL+SSL-ERROR is its root. io-socket's SBCL
-     ;; connect makes its sockets with sb-bsd-sockets, whose own errors can
-     ;; escape it (no address family, no descriptors).
+     ;; deadline passed) and IO-SOCKET-ERROR (refused connect, reset).
+     ;; cl-stack-ssl: TLS-ERROR for a failed handshake, cl+ssl's own
+     ;; conditions on reads and writes. io-socket's SBCL connect makes its
+     ;; sockets with sb-bsd-sockets, whose own errors can escape it (no
+     ;; address family, no descriptors).
      ((or io-socket:io-timeout io-socket:io-socket-error
-          usocket:socket-error usocket:ns-error stream-error cl-stack-ssl:cl+ssl-error
+          usocket:socket-error usocket:ns-error stream-error
+          cl-stack-ssl:tls-error cl-stack-ssl:cl+ssl-error
           #+sbcl sb-bsd-sockets:socket-error
           #+sbcl sb-bsd-sockets:name-service-error)
          (e)
@@ -79,16 +90,18 @@ writes CR LF itself)."
    binary :external-format (flexi-streams:make-external-format :latin-1 :eol-style :lf)))
 
 (defun %tls-stream (backend socket)
-  "A TLS client stream with SNI and hostname verification over SOCKET, an
-IO-SOCKET:DEADLINE-STREAM: cl+ssl runs over its raw descriptor (the
-socket's own usocket stream on a Lisp where io-socket has none). The
-handshake runs under WITH-IO-DEADLINE of CONNECT-TIMEOUT seconds."
+  "A TLS client stream (CL-STACK-SSL:MAKE-TLS-CLIENT-STREAM: SNI, chain and
+host name checked unless TLS-VERIFY is NIL) over SOCKET, an
+IO-SOCKET:DEADLINE-STREAM: it runs over the raw descriptor (the socket's
+own usocket stream on a Lisp where io-socket has none). The handshake runs
+under WITH-IO-DEADLINE of CONNECT-TIMEOUT seconds."
   (flet ((handshake ()
-           (cl+ssl:make-ssl-client-stream
+           (cl-stack-ssl:make-tls-client-stream
             (or (io-socket:deadline-stream-fd socket)
                 (usocket:socket-stream (io-socket:deadline-stream-socket socket)))
             :hostname (smtp-host backend)
-            :verify (smtp-tls-verify backend))))
+            :verify (smtp-tls-verify backend)
+            :ca-file (smtp-tls-ca-file backend))))
     (let ((seconds (smtp-connect-timeout backend)))
       (if seconds
           (io-socket:with-io-deadline (seconds) (handshake))
