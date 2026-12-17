@@ -8,6 +8,9 @@
    (password :initarg :password :initform nil)
    (starttls :initarg :starttls :accessor smtp-starttls :initform nil)
    (tls :initarg :tls :accessor smtp-tls :initform nil)
+   (allow-plaintext-auth :initarg :allow-plaintext-auth :accessor smtp-allow-plaintext-auth
+                         :initform nil
+                         :documentation "True: AUTH may go over a connection without TLS.")
    (tls-verify :initarg :tls-verify :accessor smtp-tls-verify :initform :required)
    (connect-timeout :initarg :connect-timeout :accessor smtp-connect-timeout
                     :initform 30)
@@ -22,12 +25,15 @@ TLS is cl+ssl through cl-stack-ssl: implicit (TLS, port 465) or STARTTLS
 (port 587); AUTH PLAIN / LOGIN with USERNAME and PASSWORD."))
 
 (defun make-smtp-backend (&key (host "127.0.0.1") port (ehlo-host "localhost")
-                            username password starttls tls (tls-verify :required)
+                            username password starttls tls allow-plaintext-auth
+                            (tls-verify :required)
                             (connect-timeout 30) (read-timeout 600))
   "An SMTP backend. PORT defaults to 465 with :TLS (implicit TLS, Python
 SMTP_SSL), else 25. :STARTTLS T upgrades after EHLO and refuses to go on
 in the clear when the server does not offer it. :USERNAME / :PASSWORD
-authenticate (AUTH PLAIN, else LOGIN). TLS-VERIFY is cl+ssl's :VERIFY.
+authenticate (AUTH PLAIN, else LOGIN), only over :TLS or :STARTTLS unless
+:ALLOW-PLAINTEXT-AUTH is true (0.6.0): else a send signals MAIL-AUTH-ERROR
+before anything is written. TLS-VERIFY is cl+ssl's :VERIFY.
 CONNECT-TIMEOUT bounds the connect and the TLS handshake, READ-TIMEOUT
 (seconds, NIL for none) the wait for each reply and each write (a command,
 64 KiB of DATA): a server that stops answering or stops reading is
@@ -38,6 +44,7 @@ MAIL-SEND-ERROR, on every OS."
                                :ehlo-host ehlo-host
                                :username username :password password
                                :starttls starttls :tls tls :tls-verify tls-verify
+                               :allow-plaintext-auth allow-plaintext-auth
                                :connect-timeout connect-timeout
                                :read-timeout read-timeout))
 
@@ -57,7 +64,7 @@ the original condition as its CAUSE (the report prints it)."
      ;; connect makes its sockets with sb-bsd-sockets, whose own errors can
      ;; escape it (no address family, no descriptors).
      ((or io-socket:io-timeout io-socket:io-socket-error
-          usocket:socket-error usocket:ns-error stream-error cl+ssl::cl+ssl-error
+          usocket:socket-error usocket:ns-error stream-error cl-stack-ssl:cl+ssl-error
           #+sbcl sb-bsd-sockets:socket-error
           #+sbcl sb-bsd-sockets:name-service-error)
          (e)
@@ -96,7 +103,7 @@ own transport errors are of no further use."
   (unwind-protect
        (dolist (s streams)
          (handler-case (close s :abort abort)
-           ((or stream-error usocket:socket-error cl+ssl::cl+ssl-error) () nil)))
+           ((or stream-error usocket:socket-error cl-stack-ssl:cl+ssl-error) () nil)))
     (handler-case (close socket :abort abort)
       ((or stream-error usocket:socket-error) ()
         (close socket :abort t)))))
@@ -151,7 +158,11 @@ dropped."
                                 :starttls (and (smtp-starttls backend)
                                                (lambda ()
                                                  (let ((s (text (tls))))
-                                                   (values s s)))))
+                                                   (values s s))))
+                                :tls
+                                (smtp-tls backend)
+                                :allow-plaintext-auth
+                                (smtp-allow-plaintext-auth backend))
                  (setf done t)))
           (%close-quietly streams socket (not done))))))
   message)

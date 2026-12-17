@@ -1,9 +1,9 @@
 (defsystem "mail-protocol"
-  :version "0.5.0"
+  :version "0.6.0"
   :description "Email message + send GFs + IMAP (stack-mail); MIME via mime-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "mime-protocol" "0.3.5") (:version "encoding-protocol" "0.6.0")
+  :depends-on ((:version "mime-protocol" "0.5.0") (:version "encoding-protocol" "0.6.0")
                "datetime-protocol" "bordeaux-threads" (:version "cl-stack-idna" "0.2.0") (:version "ip-protocol" "0.2.0"))
   :properties (:cl-repo (:ci (:with ("mail-backend-memory" "mail-backend-smtp"))))
   :serial t
@@ -45,7 +45,8 @@
                (:file "address-leftovers-test")
                (:file "charset-test")
                (:file "io-timeout-test")
-               (:file "addr-spec-test"))
+               (:file "addr-spec-test")
+               (:file "review-1217-test"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "tests failed for ~A" (component-name c)))))
