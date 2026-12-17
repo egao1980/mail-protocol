@@ -82,6 +82,11 @@
            #:imap-literal
            #:parse-addr-spec
            #:valid-addr-spec-p
-           #:mail-address-error-cause))
+           #:mail-address-error-cause
+           #:mail-decode-error
+           #:mail-decode-error-charset
+           #:mail-decode-error-cause
+           #:*imap-max-line-octets*
+           #:*imap-max-response-lines*))
 
 (in-package #:mail-protocol)

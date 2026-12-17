@@ -49,6 +49,15 @@ checked: no CR, LF or NUL, and no 8-bit text unless UTF8=ACCEPT is on."
 string: servers cap the command line length (RFC 7162 §4 suggests 8192
 octets for a whole line).")
 
+(defvar *imap-max-line-octets* 1000000
+  "The longest response line the client reads, in octets, a literal's
+content not counted (Python imaplib's _MAXLINE). A longer one is IMAP-ERROR
+and the connection is dropped.")
+
+(defvar *imap-max-response-lines* 1000000
+  "The most response lines the client reads for one command. More is
+IMAP-ERROR and the connection is dropped.")
+
 (defstruct (%imap-literal (:constructor %imap-literal (text &optional octets)))
   "A string sent as an IMAP literal: {n} CRLF, the server's + continuation,
 then the N octets. OCTETS true: TEXT is octets, one character each (as
@@ -62,10 +71,11 @@ PRINT-MESSAGE writes them), else characters sent as UTF-8."
       (length string)
       (length (encoding-protocol:encode string :encoding :utf-8))))
 
-(defun %check-line-safe (value what)
+(defun %check-line-safe (value what &key secret)
   "VALUE, unless it holds CR, LF or NUL, or a lone UTF-16 surrogate (no
 UTF-8 or modified UTF-7 form): then IMAP-ARGUMENT-ERROR. WHAT names the
-argument in the message."
+argument in the message. SECRET (a password): the message names WHAT
+only, and the condition does not keep VALUE."
   (let ((bad (position-if (lambda (c)
                             (or (char= c #\Return) (char= c #\Newline)
                                 (char= c (code-char 0))))
@@ -73,9 +83,9 @@ argument in the message."
         (surrogate (position-if (lambda (c) (<= #xD800 (char-code c) #xDFFF)) value)))
     (when bad
       (error 'imap-argument-error
-             :argument value
-             :message (format nil "the ~A ~S holds ~A at ~D; the rest would reach the server as another command"
-                              what value
+             :argument (unless secret value)
+             :message (format nil "the ~A~:[ ~S~;~*~] holds ~A at ~D; the rest would reach the server as another command"
+                              what secret value
                               (case (char value bad)
                                 (#\Return "CR")
                                 (#\Newline "LF")
@@ -83,9 +93,9 @@ argument in the message."
                               bad)))
     (when surrogate
       (error 'imap-argument-error
-             :argument value
-             :message (format nil "the ~A ~S holds a lone surrogate U+~4,'0X at ~D"
-                              what value (char-code (char value surrogate)) surrogate)))
+             :argument (unless secret value)
+             :message (format nil "the ~A~:[ ~S~;~*~] holds a lone surrogate U+~4,'0X at ~D"
+                              what secret value (char-code (char value surrogate)) surrogate)))
     value))
 
 (defun %astring-atom-p (string)
@@ -413,6 +423,15 @@ continuation. For a command without a literal, WIRE is its only segment."
           collect tok
         while pos))
 
+(defparameter +imap-statuses+
+  '(("OK" . :ok) ("NO" . :no) ("BAD" . :bad) ("BYE" . :bye) ("PREAUTH" . :preauth))
+  "The status words of RFC 3501 §7.1 and their keywords.")
+
+(defun %imap-status (word)
+  "WORD (upper case) as a status keyword, :UNKNOWN for any other word: a
+server's text is never interned (#28)."
+  (or (cdr (assoc word +imap-statuses+ :test #'string=)) :unknown))
+
 (defun parse-imap-untagged (line)
   "Parse an untagged (`* …`) IMAP line into a plist-like list."
   (let* ((rest (string-trim '(#\Space #\Tab #\Return #\Newline)
@@ -426,7 +445,7 @@ continuation. For a command without a literal, WIRE is its only segment."
     (cond
       ((null tokens) (list :untagged :unknown rest))
       ((member head '("OK" "NO" "BAD" "BYE" "PREAUTH") :test #'string=)
-       (list :untagged (intern head :keyword)
+       (list :untagged (%imap-status head)
              (string-trim '(#\Space) (subseq rest (length (first tokens))))))
       ((string= head "SEARCH")
        (list :untagged :search
@@ -467,33 +486,127 @@ continuation. For a command without a literal, WIRE is its only segment."
               (text (if (< sp2 (length rest))
                         (string-trim '(#\Space) (subseq rest (1+ sp2)))
                         "")))
-         (list :tagged tag (intern status :keyword) text))))))
+         (list :tagged tag (%imap-status status) text))))))
+
+(defun %imap-skip-spaces (text i)
+  (loop while (and (< i (length text)) (char= #\Space (char text i)))
+        do (incf i))
+  i)
+
+(defun %imap-read-quoted (text i)
+  "The quoted string at I in TEXT. → (values its text, the index after it)."
+  (let ((out (make-string-output-stream))
+        (j (1+ i))
+        (n (length text)))
+    (loop while (< j n)
+          do (let ((c (char text j)))
+               (cond
+                 ((char= c #\\)
+                  (when (< (1+ j) n)
+                    (write-char (char text (1+ j)) out))
+                  (incf j 2))
+                 ((char= c #\")
+                  (return-from %imap-read-quoted
+                    (values (get-output-stream-string out) (1+ j))))
+                 (t
+                  (write-char c out)
+                  (incf j)))))
+    (values (get-output-stream-string out) n)))
+
+(defun %imap-read-literal (text i octet-mode)
+  "The literal ({N}, {N+} or ~{N}) at I in TEXT, its octets folded in after
+the line end. → (values its text, the index after it), or NIL."
+  (let* ((open (if (char= #\~ (char text i)) (1+ i) i))
+         (close (position #\} text :start open))
+         (n (and close
+                 (< open (length text))
+                 (char= #\{ (char text open))
+                 (parse-integer text :start (1+ open) :end close :junk-allowed t))))
+    (when n
+      (let ((start (1+ close)))
+        (when (and (< start (length text)) (char= #\Return (char text start)))
+          (incf start))
+        (when (and (< start (length text)) (char= #\Newline (char text start)))
+          (incf start))
+        (let ((stop start)
+              (octets 0))
+          (loop while (and (< stop (length text)) (< octets n))
+                do (incf octets (%char-octets (char text stop) octet-mode))
+                   (incf stop))
+          (values (subseq text start stop) stop))))))
+
+(defun %imap-read-value (text i octet-mode)
+  "The value at I in TEXT. → (values value next): a quoted string or a
+literal gives its text, a list :LIST, an atom (NIL, a number, a flag) NIL."
+  (let ((n (length text)))
+    (cond
+      ((>= i n) (values nil n))
+      ((char= #\" (char text i)) (%imap-read-quoted text i))
+      ((or (char= #\{ (char text i))
+           (and (char= #\~ (char text i)) (< (1+ i) n) (char= #\{ (char text (1+ i)))))
+       (multiple-value-bind (value next) (%imap-read-literal text i octet-mode)
+         (if next (values value next) (values nil n))))
+      ((char= #\( (char text i))
+       (let ((j (1+ i)))
+         (loop
+           (setf j (%imap-skip-spaces text j))
+           (cond
+             ((>= j n) (return (values :list n)))
+             ((char= #\) (char text j)) (return (values :list (1+ j))))
+             (t (setf j (nth-value 1 (%imap-read-value text j octet-mode))))))))
+      (t
+       (values nil (max (1+ i) (or (position-if (lambda (c) (find c " ()")) text :start i) n)))))))
+
+(defun %imap-read-item-name (text i)
+  "The FETCH item name at I in TEXT, its section [...] (which may hold a
+list and quoted strings) and partial <...> included. → (values name next)."
+  (let ((n (length text))
+        (j i))
+    (loop while (and (< j n) (not (find (char text j) " ()[")))
+          do (incf j))
+    (when (and (< j n) (char= #\[ (char text j)))
+      (let ((depth 0))
+        (loop while (< j n)
+              do (let ((c (char text j)))
+                   (cond
+                     ((char= c #\") (setf j (nth-value 1 (%imap-read-quoted text j))))
+                     (t
+                      (case c
+                        (#\[ (incf depth))
+                        (#\] (decf depth)))
+                      (incf j)
+                      (when (zerop depth)
+                        (return))))))))
+    (when (and (< j n) (char= #\< (char text j)))
+      (let ((close (position #\> text :start j)))
+        (setf j (if close (1+ close) n))))
+    (values (subseq text i j) j)))
 
 (defun %extract-fetch-literal (rest &optional octet-mode)
-  "Pull RFC822 / BODY[] literal text after `{n}` if it is inline in REST.
-N counts octets: UTF-8 octets of the text, or one per character in
-OCTET-MODE (a Latin-1 stream). The text starts after the CRLF (or LF) that
-ends the {n} line."
-  (let ((pos (or (search "RFC822 {" rest :test #'char-equal)
-                 (search "BODY[] {" rest :test #'char-equal)
-                 (search "BODY.PEEK[] {" rest :test #'char-equal))))
-    (when pos
-      (let* ((brace (position #\{ rest :start pos))
-             (end (and brace (position #\} rest :start brace))))
-        (when (and brace end)
-          (let ((n (parse-integer rest :start (1+ brace) :end end :junk-allowed t))
-                (start (1+ end)))
-            (when (and (< start (length rest)) (char= #\Return (char rest start)))
-              (incf start))
-            (when (and (< start (length rest)) (char= #\Newline (char rest start)))
-              (incf start))
-            (when (and n (< start (length rest)))
-              (let ((stop start)
-                    (octets 0))
-                (loop while (and (< stop (length rest)) (< octets n))
-                      do (incf octets (%char-octets (char rest stop) octet-mode))
-                         (incf stop))
-                (subseq rest start stop)))))))))
+  "The message text in REST, a FETCH response (\"1 FETCH (...)\", its
+literals folded in): the value of its RFC822, BODY[] or BODY.PEEK[] item,
+read as IMAP syntax (RFC 3501 §9: atoms, quoted strings, literals, lists),
+so text inside another item (a sender's Subject in ENVELOPE) is never taken
+for it (#28). A literal's N counts octets: UTF-8 octets of the text, or one
+per character in OCTET-MODE (a Latin-1 stream); it starts after the CRLF
+(or LF) that ends the {N} line. → the text, or NIL."
+  (let ((open (position #\( rest)))
+    (when open
+      (let ((i (1+ open))
+            (n (length rest)))
+        (loop
+          (setf i (%imap-skip-spaces rest i))
+          (when (or (>= i n) (char= #\) (char rest i)))
+            (return nil))
+          (multiple-value-bind (name next) (%imap-read-item-name rest i)
+            (when (= next i)
+              (return nil))
+            (multiple-value-bind (value after)
+                (%imap-read-value rest (%imap-skip-spaces rest next) octet-mode)
+              (when (and (stringp value)
+                         (member name '("RFC822" "BODY[]" "BODY.PEEK[]") :test #'string-equal))
+                (return value))
+              (setf i after))))))))
 
 (defun %char-octets (c octet-mode)
   "Octets C takes on the wire: 1 in OCTET-MODE (a Latin-1 stream carrying
@@ -561,18 +674,26 @@ IMAP-ERROR. A two-way stream is judged by its two sides."
                  (every (lambda (c) (char<= #\0 c #\9)) digits)
                  (parse-integer digits))))))))
 
-(defun %read-wire-line (stream octet-mode)
+(defun %read-wire-line (stream octet-mode &optional (limit *imap-max-line-octets*))
   "One line from STREAM without its LF (a CR before it stays, as READ-LINE
 leaves it), or NIL at end of file. On a binary stream (OCTET-MODE :BINARY)
-each octet is one character of the same code, as on a Latin-1 stream."
-  (if (eq octet-mode :binary)
-      (let ((first (read-byte stream nil nil)))
+each octet is one character of the same code, as on a Latin-1 stream. A
+line longer than LIMIT characters (NIL: no limit) is IMAP-ERROR (#28)."
+  (let ((count 0))
+    (flet ((next ()
+             (if (eq octet-mode :binary)
+                 (let ((b (read-byte stream nil nil)))
+                   (and b (code-char b)))
+                 (read-char stream nil nil))))
+      (let ((first (next)))
         (when first
           (with-output-to-string (o)
-            (loop for b = first then (read-byte stream nil nil)
-                  until (or (null b) (= b 10))
-                  do (write-char (code-char b) o)))))
-      (read-line stream nil nil)))
+            (loop for c = first then (next)
+                  until (or (null c) (char= c #\Newline))
+                  do (when (and limit (> (incf count) limit))
+                       (error 'imap-error
+                              :message (format nil "an IMAP response line is over ~D octets" limit)))
+                     (write-char c o))))))))
 
 (defun %read-literal (stream n octet-mode out)
   "Copy an N-octet literal from STREAM to OUT, its line breaks kept.
@@ -580,7 +701,8 @@ each octet is one character of the same code, as on a Latin-1 stream."
 NIL at end of file."
   (let ((remaining n))
     (loop
-      (let ((line (%read-wire-line stream octet-mode)))
+      (let ((line (%read-wire-line stream octet-mode (and *imap-max-line-octets*
+                                                          (+ remaining *imap-max-line-octets*)))))
         (unless line
           (return nil))
         (let ((pos 0)
@@ -651,8 +773,11 @@ stream out of step: it is IMAP-ERROR, and the client is :disconnected."
                             (notany (lambda (l) (%tagged-line-p l tag)) lines))
                  finally (return all))))
       (s
-       (let ((octet-mode (%octet-mode-p s)))
+       (let ((octet-mode (%octet-mode-p s)) (count 0))
          (flet ((read-one ()
+                  (when (and *imap-max-response-lines* (> (incf count) *imap-max-response-lines*))
+                    (error 'imap-error :tag tag
+                                       :message (format nil "the reply is over ~D lines" *imap-max-response-lines*)))
                   (or (%read-response-line s octet-mode)
                       (error 'imap-error :tag tag :message "IMAP connection closed")))
                 (send (segment)
@@ -834,17 +959,32 @@ UTF8=ACCEPT is on. Not a string, or CR, LF or NUL → IMAP-ARGUMENT-ERROR."
 
 (defmethod imap-connect ((client imap-client) &key)
   (let* ((lines (%io client nil nil))
-         (parsed (%parse-lines (or lines '("* OK IMAP4rev1 ready")))))
+         (parsed (%parse-lines (or lines '("* OK IMAP4rev1 ready"))))
+         (bye (find-if (lambda (p) (and (eq (first p) :untagged) (eq (second p) :bye)))
+                       parsed)))
+    (setf (imap-client-greeting client) parsed)
+    (when bye
+      ;; RFC 3501 §7.1.5: the server will not serve this connection.
+      (setf (imap-client-state client) :disconnected)
+      (error 'imap-error :status :bye
+                         :message (format nil "the server refused the connection~@[: ~A~]"
+                                          (third bye))))
     (%note-capabilities client parsed)
-    (setf (imap-client-greeting client) parsed
-          (imap-client-state client) :connected)
+    (setf (imap-client-state client) :connected)
     parsed))
 
 (defmethod imap-login ((client imap-client) username password &key)
-  (dolist (v (list username password))
-    (unless (stringp v)
-      (error 'imap-argument-error :argument v
-                                  :message (format nil "LOGIN wants strings, got ~S" v))))
+  (unless (stringp username)
+    (error 'imap-argument-error :argument username
+                                :message (format nil "LOGIN wants a user name string, got ~S" username)))
+  (unless (stringp password)
+    (error 'imap-argument-error :message "LOGIN wants a password string"))
+  (%check-line-safe username "user name")
+  (%check-line-safe password "password" :secret t)
+  (when (member "LOGINDISABLED" (imap-client-capabilities client) :test #'string-equal)
+    ;; RFC 3501 §6.2.3: the client MUST NOT send LOGIN then.
+    (error 'imap-auth-error
+           :message "the server advertises LOGINDISABLED, so LOGIN is not sent (RFC 3501 6.2.3); STARTTLS first"))
   (multiple-value-bind (parsed tag) (imap-command client "LOGIN" username password)
     (let ((tagged (%tagged-status parsed)))
       (when (and tagged (eq (third tagged) :no))
@@ -890,8 +1030,14 @@ UTF8=ACCEPT is on. Not a string, or CR, LF or NUL → IMAP-ARGUMENT-ERROR."
                          when body
                            collect body)))
       (unless bodies
-        (let ((lit (%extract-fetch-literal (format nil "~{~a~%~}" lines) octet-mode)))
-          (when lit (push lit bodies))))
+        ;; An io-fn may give a literal's text as lines of its own: read the
+        ;; first FETCH response and the lines after it as one.
+        (let ((tail (member-if (lambda (line)
+                                 (let ((p (parse-imap-response line)))
+                                   (and (eq (first p) :untagged) (eq (second p) :fetch))))
+                               lines)))
+          (let ((lit (and tail (%extract-fetch-literal (format nil "~{~a~%~}" tail) octet-mode))))
+            (when lit (push lit bodies)))))
       (mapcar (lambda (b)
                 (if (plusp (length b))
                     (handler-case

@@ -4,9 +4,9 @@ Email **compose / parse / send / IMAP** for [cl-stack](https://github.com/egao19
 
 | System | Role | OCI |
 |--------|------|-----|
-| `mail-protocol` (`stack-mail`) | `make-message` / `add-alternative` / `add-attachment` / `parse-message` / `send` / IMAP | **0.5.0** |
+| `mail-protocol` (`stack-mail`) | `make-message` / `add-alternative` / `add-attachment` / `parse-message` / `send` / IMAP | **0.6.0** |
 | `mail-backend-memory` | Default in tests — records sent messages | **0.5.0** |
-| `mail-backend-smtp` | SMTP over [io-socket](https://github.com/egao1980/io-protocol#io-socket-deadline-bounded-socket-streams): AUTH PLAIN / LOGIN, STARTTLS, implicit TLS (cl-stack-ssl) | **0.5.0** |
+| `mail-backend-smtp` | SMTP over [io-socket](https://github.com/egao1980/io-protocol#io-socket-deadline-bounded-socket-streams): AUTH PLAIN / LOGIN, STARTTLS, implicit TLS (cl-stack-ssl) | **0.6.0** |
 
 Bcc is envelope-only (stripped from `print-message`).
 
@@ -35,6 +35,7 @@ Bcc is envelope-only (stripped from `print-message`).
 - `print-message` returns octets, one character per octet (mime-protocol's `print-mime`): write it to the wire through ISO-8859-1.
 - `add-alternative content &key (subtype "html") charset` makes the body `multipart/alternative`. `add-attachment data &key content-type filename disposition` makes the message `multipart/mixed` (body first). Octets are base64; a string is a text attachment. The content type defaults from the filename. Either order nests as `mixed(alternative(text, html), attachments…)`.
 - Reading: `message-body` (`:subtype "html"` for the HTML part), `message-attachments`, `message-date`, `message-id`.
+- `message-body` never fails on octets that do not match the charset (0.6.0, #27): received mail often has 8-bit octets under `us-ascii`, none named, or Latin-1 labelled UTF-8. Each ill-formed sequence becomes U+FFFD, as Python's `get_content()` does; in a charset other than UTF-8 and US-ASCII the text is then read as UTF-8 that way. `:strict t` signals `mail-decode-error` (a `mail-parse-error`; `mail-decode-error-charset`, `mail-decode-error-cause` = the encoding-protocol condition) with restarts `use-value` (your text) and `continue` (the UTF-8 reading).
 
 ## Send over SMTP (Python `smtplib`)
 
@@ -55,7 +56,8 @@ Bcc is envelope-only (stripped from `print-message`).
 | `:host` `:port` | `"127.0.0.1"`, 465 with `:tls`, else 25 | |
 | `:tls` | `nil` | implicit TLS (SMTPS) |
 | `:starttls` | `nil` | upgrade after EHLO; a server that does not offer STARTTLS is an error, never a plain send |
-| `:username` `:password` | `nil` | AUTH PLAIN, else LOGIN, whichever the server offers first |
+| `:username` `:password` | `nil` | AUTH PLAIN, else LOGIN, whichever the server offers first; only over `:tls` or `:starttls` (0.6.0): without either a send is `mail-auth-error` before anything is written |
+| `:allow-plaintext-auth` | `nil` | `t` lets AUTH go over a connection without TLS (a local relay) |
 | `:tls-verify` | `:required` | cl+ssl's `:verify`; SNI + hostname check, OS trust store from cl-stack-ssl |
 | `:ehlo-host` | `"localhost"` | |
 | `:connect-timeout` | `30` | seconds for the TCP connect and the TLS handshake (implicit or STARTTLS) |
@@ -68,6 +70,8 @@ No SMTP command carries CR or LF: an address that holds one is refused when the 
 Conditions: `mail-send-error` (`code` = SMTP reply code, `cause` = the io-socket condition (an `io-timeout` subclass, or `io-socket-error` for a refused or reset connection), else the usocket / stream / cl+ssl condition) and its subclass `mail-auth-error` (535, or no common AUTH mechanism). `smtp-dialogue` drives the protocol on any pair of character streams, one character per octet (tests script it), an optional `:await-reply` function called before each reply (the backend passes none: io-socket bounds its waits); the backend's streams are ISO-8859-1, so `print-message`'s octets reach the wire as they are (#5). The DATA payload is sent as smtplib sends it: every line end (CRLF, a bare LF or a bare CR) becomes CRLF before dot-stuffing, so a bare CR never reaches the wire and a body holding `<CR>.<CR>` cannot end the message early (SMTP smuggling, #7).
 
 ## IMAP
+
+Since 0.6.0 (#28): a FETCH response is read as IMAP syntax (atoms, quoted strings, literals by their size, lists, sections), so the body is the value of the `RFC822` / `BODY[]` item and never text inside another item (a sender's Subject in `ENVELOPE`). A status word other than OK, NO, BAD, BYE and PREAUTH is `:unknown`: server text is never interned. `imap-login` refuses with `imap-auth-error`, before anything is written, when the server advertises `LOGINDISABLED` (RFC 3501 §6.2.3); a password with CR, LF, NUL or a lone surrogate is refused with a message that names the password and does not show it, and the condition does not keep it. A `* BYE` greeting is `imap-error` (status `:bye`) and leaves the client `:disconnected`. Reply lines are bounded: `*imap-max-line-octets*` (1000000, imaplib's `_MAXLINE`; a literal's content is not counted) and `*imap-max-response-lines*` per command (1000000); over either is `imap-error` and the connection is dropped. SMTP has the same: `mail-backend-smtp:*smtp-max-line-octets*` (8192, smtplib's) and `*smtp-max-reply-lines*` (1000), `mail-send-error`.
 
 IMAP (`imap-client`): `imap-connect` `imap-login` `imap-select` `imap-fetch` `imap-search` `imap-append` `imap-store` `imap-capability` `imap-enable` `imap-idle`, and `imap-command` for any other command. Inject a stream or `io-fn` — no live server required. FETCH RFC822 bodies go through `parse-message`. Conditions: `imap-error`, `imap-auth-error`, `imap-argument-error`.
 

@@ -1,9 +1,9 @@
 (defsystem "mail-backend-smtp"
-  :version "0.5.0"
+  :version "0.6.0"
   :description "mail-protocol backend — SMTP over io-socket (deadline-bounded sockets), AUTH PLAIN/LOGIN, STARTTLS and implicit TLS through cl-stack-ssl (smtplib-shaped)"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "mail-protocol" "0.4.0") "usocket" (:version "io-socket" "0.2.0") "cl-stack-ssl" "flexi-streams"
+  :depends-on ((:version "mail-protocol" "0.4.0") "usocket" (:version "io-socket" "0.2.0") (:version "cl-stack-ssl" "3.5.9.16") "flexi-streams"
                "encoding-protocol")
   :serial t
   :pathname "src/backend-smtp"

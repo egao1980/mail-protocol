@@ -156,20 +156,42 @@ would otherwise break the line."
   (mime-protocol:set-header (message-entity msg) "subject" (%wire-subject value))
   value)
 
-(defun %entity-text (entity)
+(defun %entity-text (entity &optional strict)
   "ENTITY's content as text, decoded in its Content-Type charset (UTF-8 when
-it names none encoding-protocol knows)."
+it names none encoding-protocol knows). Octets that do not decode give
+U+FFFD, as Python's get_content() and Jakarta Mail do (#27): UTF-8 and
+US-ASCII (a subset of UTF-8) for each ill-formed sequence; another charset
+falls back to reading them all as UTF-8 that way. With STRICT they signal
+MAIL-DECODE-ERROR with restarts USE-VALUE (the text to return) and
+CONTINUE (that UTF-8 reading)."
   (let ((content (mime-protocol:mime-content entity))
         (type (mime-protocol:mime-content-type entity)))
     (cond
-     ((stringp content) content)
-     ((vectorp content)
-      (encoding-protocol:decode
-       content
-       :encoding (or (let ((charset (and type (mime-protocol:media-type-charset type))))
-                       (and charset (%charset-encoding charset nil)))
-                     :utf-8)))
-     (t ""))))
+      ((stringp content) content)
+      ((vectorp content)
+       (let* ((charset (and type (mime-protocol:media-type-charset type)))
+              (encoding (or (and charset (%charset-encoding charset nil)) :utf-8)))
+         (if (and (not strict) (member encoding '(:utf-8 :ascii)))
+             (encoding-protocol:decode-utf-8-lenient content)
+             (handler-case (encoding-protocol:decode content :encoding encoding
+                                                             :strict (and strict t))
+               (encoding-protocol:encoding-error (cause)
+                 (if strict
+                     (restart-case (error 'mail-decode-error
+                                          :charset (or charset "utf-8")
+                                          :cause cause)
+                       (use-value (text)
+                         :report "Return a text of your own."
+                         :interactive (lambda ()
+                                        (format *query-io* "Text: ")
+                                        (finish-output *query-io*)
+                                        (list (read-line *query-io*)))
+                         text)
+                       (continue ()
+                         :report "Read the octets as UTF-8, U+FFFD for each ill-formed sequence."
+                         (encoding-protocol:decode-utf-8-lenient content)))
+                     (encoding-protocol:decode-utf-8-lenient content)))))))
+      (t ""))))
 
 (defun %media-type-p (entity type &optional subtype)
   (let ((mt (mime-protocol:mime-content-type entity)))
@@ -188,19 +210,24 @@ it names none encoding-protocol knows)."
   (dolist (part (mime-protocol:mime-parts entity))
     (%walk-entities part fn)))
 
-(defun message-body (msg &key (subtype "plain"))
+(defun message-body (msg &key (subtype "plain") strict)
   "The body text. A single-part message: its content, whatever its
 subtype. A multipart one: the first text/SUBTYPE part that is not an
-attachment (Python EmailMessage.get_body), else \"\"."
+attachment (Python EmailMessage.get_body), else \"\". Octets that do not
+decode in the part's charset (received mail often has 8-bit octets under
+us-ascii, or no charset named) give U+FFFD; in a charset other than UTF-8
+and US-ASCII the whole text is then read as UTF-8 that way. STRICT makes
+them MAIL-DECODE-ERROR (a MAIL-PARSE-ERROR) with restarts USE-VALUE and
+CONTINUE (0.6.0, #27)."
   (let ((entity (message-entity msg)))
     (if (not (mime-protocol:multipart-p entity))
-        (%entity-text entity)
+        (%entity-text entity strict)
         (block found
           (%walk-entities entity
                           (lambda (e)
                             (when (and (%media-type-p e "text" subtype)
                                        (not (%attachment-p e)))
-                              (return-from found (%entity-text e)))))
+                              (return-from found (%entity-text e strict)))))
           ""))))
 
 (defun message-attachments (msg)

@@ -191,7 +191,7 @@
         "the server really requires AUTH")
     (let ((b (%smtp-backend :host (%smtp-host) :port port
                             :username (%env "MAIL_SMTP_TEST_USER" "evidence")
-                            :password (%env "MAIL_SMTP_TEST_PASSWORD" "s3cret"))))
+                            :password (%env "MAIL_SMTP_TEST_PASSWORD" "s3cret") :allow-plaintext-auth t)))
       (ok (backend-send b (%to-send "auth")) "send with :username / :password"))))
 
 (deftest smtp-starttls

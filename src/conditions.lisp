@@ -7,6 +7,20 @@
 
 (define-condition mail-parse-error (mail-error) ())
 
+(define-condition mail-decode-error (mail-parse-error)
+  ((charset :initarg :charset :reader mail-decode-error-charset :initform nil
+            :documentation "The charset the text was decoded in (a string).")
+   (cause :initarg :cause :reader mail-decode-error-cause :initform nil
+          :documentation "The encoding-protocol condition under this one."))
+  (:report (lambda (c s)
+             (format s "Mail text is not ~A~@[: ~A~]"
+                     (mail-decode-error-charset c)
+                     (mail-decode-error-cause c))))
+  (:documentation
+   "Body octets that do not decode in their charset. MESSAGE-BODY signals
+it with restarts USE-VALUE (the text to return) and CONTINUE (the octets
+read as UTF-8, each ill-formed sequence U+FFFD)."))
+
 (define-condition mail-address-error (mail-parse-error)
   ((address :initarg :address :reader mail-address-error-address :initform nil
             :documentation "The address text at fault.")

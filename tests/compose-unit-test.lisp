@@ -115,7 +115,7 @@
       (apply #'%dialogue
              (list (apply #'%lines "220 hi" "250-mx" "250-AUTH LOGIN PLAIN" "250 SIZE 1000"
                           "235 ok" +after-auth+)
-                   :username "alice" :password "s3cret"))
+                   :username "alice" :password "s3cret" :allow-plaintext-auth t))
     (ok ok)
     ;; base64("\0alice\0s3cret")
     (ok (search "AUTH PLAIN AGFsaWNlAHMzY3JldA==" wire) "PLAIN preferred over LOGIN")
@@ -126,7 +126,7 @@
       (apply #'%dialogue
              (list (apply #'%lines "220 hi" "250-mx" "250 AUTH LOGIN"
                           "334 VXNlcm5hbWU6" "334 UGFzc3dvcmQ6" "235 ok" +after-auth+)
-                   :username "alice" :password "s3cret"))
+                   :username "alice" :password "s3cret" :allow-plaintext-auth t))
     (ok ok)
     (ok (search (%lines "AUTH LOGIN" "YWxpY2U=" "czNjcmV0") wire))))
 
@@ -134,13 +134,13 @@
   (let ((e (handler-case
                (%dialogue (%lines "220 hi" "250-mx" "250 AUTH PLAIN"
                                   "535 5.7.8 Authentication credentials invalid")
-                          :username "alice" :password "wrong")
+                          :username "alice" :password "wrong" :allow-plaintext-auth t)
              (mail-auth-error (e) e))))
     (ok (typep e 'mail-auth-error))
     (ok (and e (eql 535 (mail-send-error-code e))) "the reply code is kept")))
 
 (deftest smtp-auth-not-offered
-  (ok (signals (%dialogue (%lines "220 hi" "250 mx") :username "alice" :password "pw")
+  (ok (signals (%dialogue (%lines "220 hi" "250 mx") :username "alice" :password "pw" :allow-plaintext-auth t)
                'mail-auth-error)
       "no AUTH extension: refuse rather than send unauthenticated"))
 

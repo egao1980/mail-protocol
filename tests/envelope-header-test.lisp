@@ -279,7 +279,7 @@
   (multiple-value-bind (result out)
       (%scripted '("220 hi" "250-mx" "250 AUTH PLAIN")
                  :from "a@example.com" :recipients '("b@example.com") :data "x"
-                 :username (format nil "alice~Cadmin" (code-char 0)) :password "p")
+                 :username (format nil "alice~Cadmin" (code-char 0)) :password "p" :allow-plaintext-auth t)
     (ok (typep result 'mail-auth-error))
     (ng (search "AUTH" out))))
 
