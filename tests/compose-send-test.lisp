@@ -19,7 +19,8 @@
 ;;;     --smtp-tls-cert /certs/cert.pem --smtp-tls-key /certs/key.pem --smtp-require-starttls
 ;;;   docker run -d -p 127.0.0.1:11028:1025 -v $PWD/certs:/certs:ro axllent/mailpit \
 ;;;     --smtp-tls-cert /certs/cert.pem --smtp-tls-key /certs/key.pem --smtp-require-tls
-;;; cert.pem: CN=127.0.0.1, signed by a CA whose PEM is in MAIL_SMTP_TEST_CA
+;;; cert.pem: SAN IP 127.0.0.1 (an IP host is checked against the IP entries,
+;;; not the CN), signed by a CA whose PEM is in MAIL_SMTP_TEST_CA
 ;;; (TLS tests skip without it; the CA is added to cl+ssl's global context).
 ;;; Ports: MAIL_SMTP_TEST_AUTH_PORT / _STARTTLS_PORT / _TLS_PORT.
 
