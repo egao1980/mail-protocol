@@ -86,8 +86,7 @@ the original condition as its CAUSE (the report prints it)."
 dialogue writes PRINT-MESSAGE's octets as they are and commands as UTF-8,
 so nothing is encoded twice (#5). #\\Newline is a bare LF (the dialogue
 writes CR LF itself)."
-  (flexi-streams:make-flexi-stream
-   binary :external-format (flexi-streams:make-external-format :latin-1 :eol-style :lf)))
+  (encoding-protocol:make-text-stream binary :encoding :iso-8859-1 :line-end :lf))
 
 (defun %tls-stream (backend socket)
   "A TLS client stream (CL-STACK-SSL:MAKE-TLS-CLIENT-STREAM: SNI, chain and

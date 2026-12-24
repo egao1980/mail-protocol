@@ -19,7 +19,7 @@
 
 (defsystem "mail-protocol/tests"
   :depends-on ("mail-protocol" "mail-backend-memory" "mail-backend-smtp" "rove"
-               "usocket" "io-socket" "cl-stack-ssl" "datetime-protocol" "flexi-streams" "cl-stack-idna" "ip-protocol")
+               "usocket" "io-socket" "cl-stack-ssl" "datetime-protocol" "cl-stack-idna" "ip-protocol")
   :pathname "tests"
   :serial t
   :components ((:file "package")
