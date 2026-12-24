@@ -32,6 +32,17 @@
                                      (message-body (%body-in-charset charset octets))))
       (format nil "charset=~A decodes as Python's codec does" charset)))
 
+;;; encoding-protocol 0.18.0 keeps shift_jis / gb2312 to Python's strict
+;;; codecs; mail sends CP932 / GBK under those labels, so a body reads as the
+;;; superset (mime-protocol:charset-superset, WHATWG Encoding).
+(deftest-parametrize body-labels-read-as-supersets
+    ((charset octets text)
+     ("shift_jis" '(#x87 #x40 #x81 #x60) (%u "~C~C" #x2460 #xFF5E))
+     ("gb2312" '(#x9C #x79) (%u "~C" #x6E2C)))
+  (ok (equal text (string-right-trim '(#\Return #\Newline)
+                                     (message-body (%body-in-charset charset octets))))
+      (format nil "charset=~A reads as its superset" charset)))
+
 (deftest unknown-charset-falls-back-to-utf-8
   (ok (equal "plain"
              (string-right-trim '(#\Return #\Newline)

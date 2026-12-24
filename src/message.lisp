@@ -48,9 +48,10 @@ add header fields (Python: ValueError)."
 \"windows-31j\", \"iso-2022-jp\"): ENCODING-PROTOCOL:FIND-ENCODING maps
 IANA names and Python's aliases, loads an on-demand charset (big5,
 iso-2022-jp, euc-kr, cp949, gb18030) the first time, and never interns an
-unknown name. When it names no charset (an unknown name, a charset whose
-system does not load, or a transfer encoding such as base64), signal
-MAIL-PARSE-ERROR, or return NIL when ERRORP is NIL."
+unknown name; MIME-PROTOCOL:CHARSET-SUPERSET then reads shift_jis as CP932
+and gb2312 as GBK, as mail sends them. When it names no charset (an unknown
+name, a charset whose system does not load, or a transfer encoding such as
+base64), signal MAIL-PARSE-ERROR, or return NIL when ERRORP is NIL."
   (let ((system nil))
     (flet ((unknown (&optional reason)
              (if errorp
@@ -77,7 +78,7 @@ MAIL-PARSE-ERROR, or return NIL when ERRORP is NIL."
                                       :encoding encoding)
           (encoding-protocol:encoding-unknown-encoding (e)
             (unknown (encoding-protocol:encoding-error-message e))))
-        encoding))))
+        (mime-protocol:charset-superset encoding)))))
 
 (defun %check-token (value what)
   "VALUE, unless it is not an RFC 2045 token: then signal MAIL-PARSE-ERROR
