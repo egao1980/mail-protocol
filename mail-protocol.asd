@@ -18,7 +18,8 @@
   :in-order-to ((test-op (test-op "mail-protocol/tests"))))
 
 (defsystem "mail-protocol/tests"
-  :depends-on ("mail-protocol" "mail-backend-memory" "mail-backend-smtp" "rove"
+  :depends-on ("mail-protocol" "mail-backend-memory" "mail-backend-smtp"
+               (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2")
                "usocket" "io-socket" "cl-stack-ssl" "datetime-protocol" "cl-stack-idna" "ip-protocol")
   :pathname "tests"
   :serial t
